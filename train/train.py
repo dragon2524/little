@@ -6,11 +6,10 @@
 # ==============================================================================
 
 import re
+import sys
 import pandas as pd
-import numpy as np
 import lightgbm as lgb
 from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import StandardScaler, RobustScaler
 from typing import Tuple, List, Optional
 
 # ==============================================================================
@@ -117,17 +116,16 @@ DATA_FILE = 'smart_weight_data.csv'    # 训练数据文件路径
 GO_FILE = 'transform.go'               # Go 源码文件路径
 MODEL_FILE = 'Model.bin'               # 输出模型文件路径
 
-# 特征预处理配置
-# StandardScaler 适用于正态分布或近似正态分布的特征
-# 其工作原理类似于统计学中的 Z-score 标准化
-STD_SCALER_FEATURES = [
-    'connect_time', 'latency', 'upload_mb', 'download_mb', 'duration_minutes', 
-    'last_used_seconds', 'traffic_density'
-]
+MIN_TRAIN_ROWS = 50                    # 训练所需的最小样本数
 
-# RobustScaler 适用于包含异常值的特征
-# 使用中位数和四分位距进行标准化，类似于箱线图的原理，对异常值不敏感
-ROBUST_SCALER_FEATURES = ['success', 'failure']
+# 特征预处理说明
+# 这里不再做 StandardScaler / RobustScaler 缩放，原因有二：
+# 1. LightGBM 对特征的单调缩放不敏感，缩放不会提升效果，只会让模型里的分裂阈值
+#    变成“缩放后坐标系”的数值；
+# 2. transform.go 只有在模型文件末尾存在 [transforms] 段时才会做缩放，
+#    而本脚本保存的模型不含该段（模型尾部即 "end of parameters"），
+#    因此若训练时缩放、推理时不缩放，阈值与输入就会错位，预测失真。
+# 若确实需要缩放，必须同时把 [transforms] 段写进模型文件，两边保持一致。
 
 # LightGBM模型超参数配置
 # 这些参数的调优类似于精密仪器的校准过程
@@ -173,6 +171,16 @@ def load_and_clean_data(file_path: str) -> Optional[pd.DataFrame]:
         print(f"数据加载失败: {e}")
         return None
 
+    # 数据加载后先做基本校验，避免后面在 dropna / 特征提取时抛出难以定位的异常
+    if len(data) == 0:
+        print(f"错误: 数据文件 '{file_path}' 为空或没有可解析的行")
+        return None
+
+    if 'weight' not in data.columns:
+        print("错误: 数据文件缺少目标列 'weight'")
+        print(f"数据中可用的列: {list(data.columns)}")
+        return None
+
     # 数据质量控制流程
     original_count = len(data)
     
@@ -186,6 +194,11 @@ def load_and_clean_data(file_path: str) -> Optional[pd.DataFrame]:
     filtered_count = original_count - final_count
     
     print(f"数据清洗完成: {original_count} → {final_count} 条记录 (过滤 {filtered_count} 条)")
+
+    if final_count < MIN_TRAIN_ROWS:
+        print(f"错误: 清洗后仅 {final_count} 条记录，少于训练所需的最小样本数 {MIN_TRAIN_ROWS}")
+        return None
+
     return data
 
 def extract_features_from_preprocessed(data: pd.DataFrame, feature_order: List[str]) -> Optional[Tuple[pd.DataFrame, pd.Series]]:
@@ -217,43 +230,6 @@ def extract_features_from_preprocessed(data: pd.DataFrame, feature_order: List[s
         available_columns = list(data.columns)
         print(f"数据中可用的列: {available_columns}")
         return None, None
-
-def apply_feature_transforms(X: pd.DataFrame, feature_order: List[str]) -> Tuple[pd.DataFrame, StandardScaler, RobustScaler]:
-    """
-    特征标准化处理
-    
-    对不同类型的特征应用相应的标准化方法。StandardScaler 基于正态分布假设，
-    而 RobustScaler 基于分位数，两者的选择类似于选择不同的测量标尺。
-    
-    Args:
-        X: 原始特征矩阵
-        feature_order: 特征顺序列表
-        
-    Returns:
-        标准化后的特征矩阵和对应的标准化器实例
-    """
-    print("开始特征标准化处理...")
-    X_transformed = X.copy()
-    
-    # 应用 StandardScaler
-    # 工作原理：(x - mean) / std，类似于统计学中的标准化得分
-    std_scaler = StandardScaler()
-    std_features_available = [f for f in STD_SCALER_FEATURES if f in X_transformed.columns]
-    
-    if std_features_available:
-        X_transformed[std_features_available] = std_scaler.fit_transform(X_transformed[std_features_available])
-        print(f"StandardScaler 处理完成，影响特征数: {len(std_features_available)}")
-    
-    # 应用 RobustScaler
-    # 工作原理：(x - median) / IQR，基于中位数和四分位距，对异常值更稳健
-    robust_scaler = RobustScaler()
-    robust_features_available = [f for f in ROBUST_SCALER_FEATURES if f in X_transformed.columns]
-    
-    if robust_features_available:
-        X_transformed[robust_features_available] = robust_scaler.fit_transform(X_transformed[robust_features_available])
-        print(f"RobustScaler 处理完成，影响特征数: {len(robust_features_available)}")
-    
-    return X_transformed, std_scaler, robust_scaler
 
 def train_lgbm_model(X_train: pd.DataFrame, y_train: pd.Series, X_test: pd.DataFrame, y_test: pd.Series) -> lgb.LGBMRegressor:
     """
@@ -300,7 +276,7 @@ def train_lgbm_model(X_train: pd.DataFrame, y_train: pd.Series, X_test: pd.DataF
     
     return model
 
-def save_model(model: lgb.LGBMRegressor, model_file: str) -> None:
+def save_model(model: lgb.LGBMRegressor, model_file: str) -> bool:
     """
     模型序列化保存
     
@@ -310,26 +286,35 @@ def save_model(model: lgb.LGBMRegressor, model_file: str) -> None:
     Args:
         model: 训练完成的模型实例
         model_file: 输出文件路径
+        
+    Returns:
+        保存成功返回 True，失败返回 False
     """
     print(f"开始保存模型至: {model_file}")
     
     try:
         # 保存 LightGBM 的原生格式，保持最佳兼容性
         model.booster_.save_model(model_file)
-        print("模型保存成功，可以直接部署")
     except Exception as e:
         print(f"模型保存失败: {e}")
+        return False
+
+    print("模型保存成功，可以直接部署")
+    return True
 
 # ==============================================================================
 # 4. 主程序流程控制
 # ==============================================================================
 
-def main() -> None:
+def main() -> int:
     """
     主程序入口
     
     按照标准的机器学习工作流程执行模型训练，包括数据预处理、
     特征工程、模型训练和模型保存等关键步骤。
+    
+    Returns:
+        0 表示成功，1 表示任一环节失败（供 train.bat / CI 判断）
     """
     print("=" * 60)
     print("Mihomo 智能权重模型训练")
@@ -345,44 +330,42 @@ def main() -> None:
     except Exception as e:
         print(f"Go 源码解析失败: {e}")
         print("程序终止")
-        return
+        return 1
     
     # 步骤2: 数据加载与清洗
     print("\n[步骤2] 数据加载与清洗")
     dataset = load_and_clean_data(DATA_FILE)
     if dataset is None:
         print("数据加载失败，程序终止")
-        return
+        return 1
     
     # 步骤3: 特征提取
     print("\n[步骤3] 特征提取")
     extraction_result = extract_features_from_preprocessed(dataset, feature_order)
     if extraction_result[0] is None:
         print("特征提取失败，程序终止")
-        return
+        return 1
     
     X, y = extraction_result
     
-    # 步骤4: 特征标准化
-    print("\n[步骤4] 特征标准化")
-    X_processed, std_scaler, robust_scaler = apply_feature_transforms(X, feature_order)
-    
-    # 步骤5: 数据集划分
-    print("\n[步骤5] 训练测试集划分")
+    # 步骤4: 数据集划分
+    print("\n[步骤4] 训练测试集划分")
     X_train, X_test, y_train, y_test = train_test_split(
-        X_processed, y, 
+        X, y, 
         test_size=0.2,      # 80/20 划分比例
         random_state=42     # 确保结果可复现
     )
     print(f"数据划分完成 - 训练集: {X_train.shape}, 测试集: {X_test.shape}")
     
-    # 步骤6: 模型训练
-    print("\n[步骤6] 模型训练")
+    # 步骤5: 模型训练
+    print("\n[步骤5] 模型训练")
     trained_model = train_lgbm_model(X_train, y_train, X_test, y_test)
     
-    # 步骤7: 模型保存
-    print("\n[步骤7] 模型保存")
-    save_model(trained_model, MODEL_FILE)
+    # 步骤6: 模型保存
+    print("\n[步骤6] 模型保存")
+    if not save_model(trained_model, MODEL_FILE):
+        print("模型保存失败，程序终止")
+        return 1
     
     # 训练完成总结
     print("\n" + "=" * 60)
@@ -390,10 +373,11 @@ def main() -> None:
     print(f"输出文件: {MODEL_FILE}")
     print("模型可进行生产环境部署")
     print("=" * 60)
+    return 0
 
 # ==============================================================================
 # 程序入口点
 # ==============================================================================
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
